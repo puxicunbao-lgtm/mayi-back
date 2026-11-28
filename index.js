@@ -33,7 +33,16 @@ const C = {
   ARGO_PORT: num(env('ARGO_PORT'), 8001),
   S5_PORT: env('S5_PORT'),
   HY2_PORT: env('HY2_PORT'),
-  REALITY_PORT: env('REALITY_PORT'),
+
+  // Reality
+  REALITY_PORT: env('REALITY_PORT'),                   // 容器内监听端口，如 4433
+  REALITY_HOST: env('REALITY_HOST'),                   // Railway TCP Proxy 分配的域名
+  REALITY_PUBLIC_PORT: env('REALITY_PUBLIC_PORT'),     // Railway TCP Proxy 分配的端口
+  REALITY_PRIVATE_KEY: env('REALITY_PRIVATE_KEY'),     // 可选：固定密钥，避免重新部署后变化
+  REALITY_PUBLIC_KEY: env('REALITY_PUBLIC_KEY'),
+  REALITY_SHORT_ID: env('REALITY_SHORT_ID'),
+  REALITY_DEST: env('REALITY_DEST', 'www.iij.ad.jp'),  // 伪装的目标站点（需支持 TLS1.3）
+
   CFIP: env('CFIP', '104.17.142.146'),
   CFPORT: num(env('CFPORT'), 443),
   NAME: env('NAME'),
@@ -92,7 +101,19 @@ function loadState() {
     };
     dirty = true;
   }
-  if (dirty) writeSecret(paths.state, JSON.stringify(s, null, 2));
+  if (dirty) {
+    try { writeSecret(paths.state, JSON.stringify(s, null, 2)); }
+    catch (e) { err('写入 state.json 失败:', e.message); }
+  }
+
+  // 环境变量里固定了 Reality 密钥时，优先使用（不依赖 Volume）
+  if (C.REALITY_PRIVATE_KEY && C.REALITY_PUBLIC_KEY) {
+    s.reality = {
+      privateKey: C.REALITY_PRIVATE_KEY,
+      publicKey: C.REALITY_PUBLIC_KEY,
+      shortId: C.REALITY_SHORT_ID || s.reality.shortId,
+    };
+  }
   return s;
 }
 
@@ -188,17 +209,19 @@ function generateConfig() {
     outbounds: [{ protocol: 'freedom', tag: 'direct' }, { protocol: 'blackhole', tag: 'block' }],
   };
 
+  // VLESS + Reality（'tcp' 在新旧版本 Xray 中都可用）
   if (validPort(C.REALITY_PORT)) {
     config.inbounds.push({
-      tag: 'vless-in', listen: '::', port: +C.REALITY_PORT, protocol: 'vless',
+      tag: 'vless-reality-in', listen: '::', port: +C.REALITY_PORT, protocol: 'vless',
       settings: { clients: [{ id: UUID, flow: 'xtls-rprx-vision' }], decryption: 'none' },
       streamSettings: {
-        network: 'raw', security: 'reality',
+        network: 'tcp', security: 'reality',
         realitySettings: {
-          show: false, dest: 'www.iij.ad.jp:443', xver: 0, serverNames: ['www.iij.ad.jp'],
+          show: false, dest: `${C.REALITY_DEST}:443`, xver: 0, serverNames: [C.REALITY_DEST],
           privateKey: state.reality.privateKey, shortIds: [state.reality.shortId],
         },
       },
+      sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], metadataOnly: false },
     });
   }
 
@@ -461,9 +484,14 @@ async function generateLinks(argoDomain) {
     const fp = certFingerprint();
     lines.push(`hysteria2://${UUID}@${serverIP}:${C.HY2_PORT}/?sni=www.bing.com&insecure=0&alpn=h3&obfs=none${fp ? `&pinSHA256=${encodeURIComponent(fp)}` : ''}#${tag}`);
   }
+
+  // Reality：Railway 上用 TCP Proxy 分配的公网地址，其他环境用探测到的 IP
   if (validPort(C.REALITY_PORT)) {
-    lines.push(`vless://${UUID}@${serverIP}:${C.REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${state.reality.publicKey}&sid=${state.reality.shortId}&type=tcp&headerType=none#${tag}`);
+    const host = C.REALITY_HOST || serverIP;
+    const port = C.REALITY_PUBLIC_PORT || C.REALITY_PORT;
+    lines.push(`vless://${UUID}@${host}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${C.REALITY_DEST}&fp=firefox&pbk=${state.reality.publicKey}&sid=${state.reality.shortId}&type=tcp&headerType=none#${tag}-reality`);
   }
+
   if (validPort(C.S5_PORT)) {
     const auth = Buffer.from(`${UUID.slice(0, 8)}:${UUID.slice(-12)}`).toString('base64');
     lines.push(`socks://${auth}@${serverIP}:${C.S5_PORT}#${tag}`);
