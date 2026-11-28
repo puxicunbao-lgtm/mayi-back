@@ -9,6 +9,7 @@
 - 二进制来自官方仓库：`XTLS/Xray-core`、`cloudflare/cloudflared`、`nezhahq/agent`（可选）
 - 下载后先校验 SHA256，通过才写入磁盘；可设 `STRICT_VERIFY=true` 强制校验
 - 支持固定隧道（token / JSON）和临时隧道（quick tunnel）
+- 可选 VLESS + Reality 节点（Railway 需开启 TCP Proxy），密钥可固定在环境变量里
 - UUID、Reality 密钥持久化到 `state.json`（需挂载 Volume，或手动固定 UUID）
 - 订阅路径可自定义；未设置时由 UUID 派生随机路径
 - 哪吒探针默认禁止远程命令执行、校验 TLS
@@ -133,6 +134,18 @@ ArgoDomain: node.example.com
 | `SHA256_WEB` / `SHA256_BOT` / `SHA256_NEZHA` | 空 | 手动指定校验值，优先于自动获取 |
 | `STRICT_VERIFY` | `false` | `true`：拿不到校验值就拒绝运行 |
 
+### Reality（可选）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `REALITY_PORT` | 空 | 容器内监听端口，如 `4433`；留空则不启用 Reality |
+| `REALITY_HOST` | 空 | Railway TCP Proxy 分配的域名，如 `xxx.proxy.rlwy.net` |
+| `REALITY_PUBLIC_PORT` | 空 | Railway TCP Proxy 分配的端口，如 `12345` |
+| `REALITY_PRIVATE_KEY` | 自动生成 | 固定私钥，避免重新部署后节点失效 |
+| `REALITY_PUBLIC_KEY` | 自动生成 | 与私钥配对的公钥，需同时设置 |
+| `REALITY_SHORT_ID` | 自动生成 | 16 位十六进制 |
+| `REALITY_DEST` | `www.iij.ad.jp` | 伪装的目标站点，需支持 TLS 1.3 |
+
 ### 哪吒探针（可选）
 
 | 变量 | 说明 |
@@ -168,12 +181,47 @@ ArgoDomain: node.example.com
 
 ## 可选：Reality（Railway 需 TCP Proxy）
 
-Argo 隧道只转发 HTTP/WebSocket，Reality 需要原始 TCP 端口。
+Argo 隧道只转发 HTTP/WebSocket，Reality 需要原始 TCP 端口，所以在 Railway 上要借助 TCP Proxy。不设置 `REALITY_PORT` 则完全不启用，行为与不加这一功能时一致。
 
-1. 添加变量 `REALITY_PORT=4433`。
-2. Railway → Settings → Networking → **TCP Proxy**，Application Port 填 `4433`，记下分配的地址 `xxx.proxy.rlwy.net:12345`。
-3. 需要在代码中增加 `REALITY_HOST` 和 `REALITY_PUBLIC_PORT` 两个变量，并让 `generateLinks` 中的 Reality 节点使用它们，而不是容器探测到的 IP 和 `REALITY_PORT`。
-4. 持久化密钥：挂载 Volume 到 `/app/.npm`，否则每次部署公钥会变。
+### 1. 本地生成密钥（只需一次）
+
+在装有 Node.js 的电脑上运行：
+
+```bash
+node -e "const c=require('crypto');const k=c.generateKeyPairSync('x25519');console.log('REALITY_PRIVATE_KEY='+k.privateKey.export({type:'pkcs8',format:'der'}).subarray(-32).toString('base64url'));console.log('REALITY_PUBLIC_KEY='+k.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('base64url'));console.log('REALITY_SHORT_ID='+c.randomBytes(8).toString('hex'))"
+```
+
+### 2. 添加 Railway 变量
+
+```
+REALITY_PORT=4433
+REALITY_PRIVATE_KEY=上一步输出
+REALITY_PUBLIC_KEY=上一步输出
+REALITY_SHORT_ID=上一步输出
+```
+
+### 3. 开启 TCP Proxy
+
+Railway → 服务 Settings → Networking → **TCP Proxy**，Application Port 填 `4433`（与 `REALITY_PORT` 一致）。保存后得到形如 `xxx.proxy.rlwy.net:12345` 的地址。
+
+### 4. 填入分配的公网地址
+
+```
+REALITY_HOST=xxx.proxy.rlwy.net
+REALITY_PUBLIC_PORT=12345
+```
+
+### 5. 重新部署
+
+订阅里会多出一条名称以 `-reality` 结尾的节点。
+
+### 注意事项
+
+- 私钥只放在 Railway Variables 里，不要提交到仓库。
+- TCP Proxy 的地址由平台分配，服务重建后可能变化，变了要同步更新 `REALITY_HOST` 和 `REALITY_PUBLIC_PORT`。
+- Reality 直连 Railway 机房 IP，不经过 Cloudflare，速度和风险特征与 Argo 节点不同，可两种都保留对比。
+- 开放 TCP 端口转发代理流量，比 HTTP 隧道更容易被平台判定违规，请留意服务条款。
+- 不设置密钥变量时，密钥保存在 `state.json`，没有挂载 Volume 则每次部署都会变。
 
 > **Hysteria2 / TUIC 无法在 Railway 使用**：二者基于 UDP/QUIC，Railway 不支持对外暴露 UDP。如需使用，请换用支持 UDP 的 VPS，并使用 sing-box 部署。
 
@@ -238,11 +286,17 @@ Node 版本过低。将 `engines.node` 设为 `20.x`，或设置变量 `NIXPACKS
 4. 设置 `CHILD_LOG=true`，日志中应出现 `Registered tunnel connection`。
 5. 访问 `https://固定域名/`：返回 502 / 1033 说明隧道未连上，404 说明 URL 或端口不对。
 
+**Reality 节点连不上**
+1. 确认 TCP Proxy 的 Application Port 与 `REALITY_PORT` 一致。
+2. 确认 `REALITY_HOST`、`REALITY_PUBLIC_PORT` 填的是 TCP Proxy 分配的值，而不是 `REALITY_PORT`。
+3. 订阅里的公钥必须与 `REALITY_PRIVATE_KEY` 配对；密钥没固定时，重新部署后需要更新订阅。
+4. 设置 `CHILD_LOG=true`，查看 xray 日志中的第一条报错。
+
 **SHA256 校验警告**
 日志出现"未做 SHA256 校验"表示该版本的校验值没取到，请用 `SHA256_WEB` / `SHA256_BOT` 手动填写。
 
 **重新部署后节点失效**
-未固定 `UUID`，或没有挂载 Volume 导致 `state.json` 丢失。固定 `UUID`，Reality 则需挂载 Volume。
+未固定 `UUID`，或没有挂载 Volume 导致 `state.json` 丢失。固定 `UUID`；Reality 则固定 `REALITY_PRIVATE_KEY` / `REALITY_PUBLIC_KEY` / `REALITY_SHORT_ID`，或挂载 Volume。
 
 ## 安全建议
 
