@@ -1,7 +1,7 @@
 {
   "name": "nodejs",
-  "version": "1,0,0",
-  "description": "Thsi is a node project",
+  "version": "1.0.0",
+  "description": "This is a node project",
   "main": "index.js",
   "author": "",
   "repository": "",
@@ -12,6 +12,7 @@
     "start": "node index.js"
   },
   "dependencies": {
+    "adm-zip": "^0.5.16",
     "axios": "latest"
   },
   "engines": {
